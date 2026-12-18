@@ -20,14 +20,17 @@ toolchain:
 curl -fsSL https://github.com/Kaijun/kodex/releases/latest/download/install.sh | sh
 ```
 
-Changing the alias requires updating only `kdx.json` (the file itself may also
-be renamed). The configuration controls:
+Changing the CLI/installer alias requires updating only `alias/kdx.json` (VSIX
+publisher and extension identity live in `alias/vsix/`). The configuration controls:
 
 - command and helper process names
 - display name
 - default home directory
 - environment-variable prefix
 - release tag prefix and repository
+
+For contributor and agent maintenance rules, see the root
+[`AGENTS.md`](../AGENTS.md) and [`alias/AGENTS.md`](AGENTS.md).
 
 `scripts/apply-alias.py` updates the upstream checkout. It deliberately keeps
 internal Rust crate names and backend protocol identifiers intact when they do

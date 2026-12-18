@@ -17,6 +17,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
+from typing import Optional
 
 EXTENSION_ID = "openai.chatgpt"
 EXTENSION_QUERY_URL = (
@@ -99,7 +100,7 @@ def kdx_build_id() -> str:
     return digest.hexdigest()[:12]
 
 
-def request_bytes(url: str, *, data: bytes | None = None) -> bytes:
+def request_bytes(url: str, *, data: Optional[bytes] = None) -> bytes:
     headers = {
         "Accept": "application/json;api-version=7.2-preview.1",
         "Content-Type": "application/json",
@@ -150,31 +151,36 @@ def latest_marketplace_asset(target_platform: str) -> tuple[str, str]:
 
 def download_file(url: str, destination: Path) -> None:
     request = urllib.request.Request(url, headers={"User-Agent": "kdx-vsix-repacker/1"})
-    with (
-        urllib.request.urlopen(request, timeout=60) as response,
-        destination.open("wb") as output,
-    ):
-        total = int(response.headers.get("Content-Length", "0"))
-        copied = 0
-        while chunk := response.read(1024 * 1024):
-            output.write(chunk)
-            copied += len(chunk)
-            if total:
-                print(
-                    f"\rDownloading VSIX: {copied * 100 // total:3d}%",
-                    end="",
-                    flush=True,
-                )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        with destination.open("wb") as output:
+            total = int(response.headers.get("Content-Length", "0"))
+            copied = 0
+            while chunk := response.read(1024 * 1024):
+                output.write(chunk)
+                copied += len(chunk)
+                if total:
+                    print(
+                        f"\rDownloading VSIX: {copied * 100 // total:3d}%",
+                        end="",
+                        flush=True,
+                    )
     if total:
         print()
 
 
 def extract_vsix(vsix: Path, destination: Path) -> dict[str, int]:
     modes: dict[str, int] = {}
+    resolved_destination = destination.resolve()
     with zipfile.ZipFile(vsix) as archive:
         if bad_file := archive.testzip():
             raise RuntimeError(f"corrupt VSIX entry: {bad_file}")
         for info in archive.infolist():
+            target_path = (resolved_destination / info.filename).resolve()
+            if (
+                target_path != resolved_destination
+                and resolved_destination not in target_path.parents
+            ):
+                raise RuntimeError(f"unsafe VSIX entry path: {info.filename}")
             mode = info.external_attr >> 16
             if mode:
                 modes[info.filename] = mode
@@ -245,7 +251,7 @@ def rewrite_package_json(
     package["kdxBuild"] = build_id
     package["displayName"] = "KDX - coding agent"
     package["description"] = (
-        "KDX is a locally repackaged coding agent extension backed by the Codex app-server protocol."
+        "KDX is a locally repackaged coding agent extension using the local KDX app-server."
     )
     package["keywords"] = [
         "kdx" if keyword == "codex" else keyword
@@ -299,6 +305,13 @@ def rewrite_package_json(
         "default": "color",
         "scope": "application",
     }
+    if "kdx.localeOverride" not in properties:
+        properties["kdx.localeOverride"] = {
+            "description": "Override the KDX interface locale.",
+            "type": ["string", "null"],
+            "default": None,
+            "scope": "application",
+        }
     commands = contributes.setdefault("commands", [])
     if not any(command.get("command") == "kdx.checkForUpdates" for command in commands):
         commands.append(
@@ -312,7 +325,9 @@ def rewrite_package_json(
     return replacements
 
 
-def rewrite_vsix_manifest(manifest_path: Path, publisher: str) -> None:
+def rewrite_vsix_manifest(
+    manifest_path: Path, publisher: str, bundled_runtime: bool
+) -> None:
     ET.register_namespace("", "http://schemas.microsoft.com/developer/vsx-schema/2011")
     tree = ET.parse(manifest_path)
     root = tree.getroot()
@@ -322,6 +337,8 @@ def rewrite_vsix_manifest(manifest_path: Path, publisher: str) -> None:
         raise RuntimeError("VSIX manifest has no Identity element")
     identity.set("Id", "kdx")
     identity.set("Publisher", publisher)
+    if not bundled_runtime:
+        identity.attrib.pop("TargetPlatform", None)
     for tag in ("DisplayName", "Description", "Tags"):
         element = root.find(f".//v:{tag}", namespace)
         if element is not None and element.text:
@@ -351,8 +368,15 @@ def rename_branded_assets(extension_dir: Path) -> dict[str, str]:
 
 
 def install_runtime(
-    extension_dir: Path, target_platform: str, runtime_dir: Path | None
+    extension_dir: Path, target_platform: str, runtime_dir: Optional[Path]
 ) -> bool:
+    if runtime_dir is None:
+        bin_dir = extension_dir / "bin"
+        if bin_dir.exists():
+            shutil.rmtree(bin_dir)
+        print("Removed bundled runtime; the VSIX will use a locally installed kdx")
+        return False
+
     platform_dir = extension_dir / "bin" / target_platform.replace("darwin", "macos")
     if not platform_dir.is_dir():
         candidates = [
@@ -368,11 +392,6 @@ def install_runtime(
     package = json.loads(package_path.read_text())
     original_binary = platform_dir / "codex"
     kdx_binary = platform_dir / "kdx"
-
-    if runtime_dir is None:
-        shutil.rmtree(extension_dir / "bin")
-        print("Removed bundled runtime; the VSIX will use a locally installed kdx")
-        return False
 
     runtime_dir = runtime_dir.resolve()
     runtime_binary = runtime_dir / "kdx"
@@ -424,15 +443,17 @@ def patch_extension(
     root: Path,
     target_platform: str,
     publisher: str,
-    runtime_dir: Path | None,
+    runtime_dir: Optional[Path],
     build_id: str,
 ) -> None:
     extension_dir = root / "extension"
     package_replacements = rewrite_package_json(
         extension_dir / "package.json", publisher, build_id
     )
-    rewrite_vsix_manifest(root / "extension.vsixmanifest", publisher)
     bundled_runtime = install_runtime(extension_dir, target_platform, runtime_dir)
+    rewrite_vsix_manifest(
+        root / "extension.vsixmanifest", publisher, bundled_runtime
+    )
 
     replacements = {
         **package_replacements,
@@ -463,7 +484,12 @@ def patch_extension(
             "CODEX_MAX_LOG_LEVEL": "KDX_MAX_LOG_LEVEL",
             "CODEX_HOME": "KDX_HOME",
             ".codex-plugin": ".kdx-plugin",
-            ".codex": ".kdx",
+            '.codex"': '.kdx"',
+            ".codex'": ".kdx'",
+            ".codex/": ".kdx/",
+            ".codex\\": ".kdx\\",
+            ".codex-": ".kdx-",
+            ".codex`": ".kdx`",
         }
     )
 
@@ -495,7 +521,11 @@ def write_vsix(source_dir: Path, output: Path) -> None:
     ) as archive:
         for path in sorted(source_dir.rglob("*")):
             if path.is_file():
-                archive.write(path, path.relative_to(source_dir).as_posix())
+                relative_name = path.relative_to(source_dir).as_posix()
+                info = zipfile.ZipInfo(relative_name, date_time=(2026, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = (path.stat().st_mode & 0xFFFF) << 16
+                archive.writestr(info, path.read_bytes())
     temporary_output.replace(output)
 
 
@@ -511,12 +541,12 @@ def validate_vsix(
             raise RuntimeError("repacked extension identity is incorrect")
         if package.get("kdxBuild") != build_id:
             raise RuntimeError("repacked extension build identity is incorrect")
-        session_filter = (
+        properties = (
             package.get("contributes", {})
             .get("configuration", {})
             .get("properties", {})
-            .get("kdx.showCurrentProjectSessionsOnly")
         )
+        session_filter = properties.get("kdx.showCurrentProjectSessionsOnly")
         if session_filter != {
             "description": (
                 "Show only sessions whose working directory exactly matches a folder "
@@ -530,6 +560,14 @@ def validate_vsix(
             raise RuntimeError(
                 "repacked extension is missing the current-project session setting"
             )
+        for required_setting in (
+            "kdx.appearanceDiffMarkerStyle",
+            "kdx.localeOverride",
+        ):
+            if required_setting not in properties:
+                raise RuntimeError(
+                    f"repacked extension is missing required setting: {required_setting}"
+                )
         visible_package_metadata = [
             package.get("displayName", ""),
             package.get("description", ""),
@@ -539,6 +577,13 @@ def validate_vsix(
             raise RuntimeError("visible package metadata still contains Codex branding")
         manifest = ET.fromstring(archive.read("extension.vsixmanifest"))
         namespace = {"v": "http://schemas.microsoft.com/developer/vsx-schema/2011"}
+        identity = manifest.find(".//v:Identity", namespace)
+        if identity is None:
+            raise RuntimeError("VSIX manifest has no Identity element")
+        if not bundled_runtime and "TargetPlatform" in identity.attrib:
+            raise RuntimeError(
+                "external-runtime VSIX manifest must not specify TargetPlatform"
+            )
         visible_manifest_metadata = [
             (manifest.find(f".//v:{tag}", namespace).text or "")
             for tag in ("DisplayName", "Description", "Tags")

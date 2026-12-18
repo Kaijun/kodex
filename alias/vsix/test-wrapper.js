@@ -31,6 +31,12 @@ function configuration(section) {
       if (section === "chatgpt" && key === "localeOverride") {
         return { globalValue: "zh-CN" };
       }
+      if (
+        section === "chatgpt" &&
+        key === "runCodexInWindowsSubsystemForLinux"
+      ) {
+        return { globalValue: true };
+      }
       return {};
     },
     async update(key, value, target) {
@@ -90,6 +96,8 @@ const upstream = {
     appServer.stdin.write(
       `${JSON.stringify({ id: 3, method: "thread/list", params: { cwd: "/explicit" } })}\n`,
     );
+    appServer.stdin.write('{"id":4,"method":"thread/');
+    appServer.stdin.write('list","params":{"cwd":null}}\n');
     const output = childProcess.execFileSync(
       "/missing/extension/bin/macos-aarch64/kdx",
       ["--version"],
@@ -186,6 +194,33 @@ async function main() {
     "darwin-arm64",
   );
   assert.equal(selectedAsset.build, "bbbbbbbbbbbb");
+  const linuxFallbackAsset = wrapper.__test.selectVsixAsset(
+    {
+      assets: [
+        { name: "kdx-1.2.3-aaaaaaaaaaaa-darwin-arm64.vsix" },
+        { name: "kdx-1.2.3-bbbbbbbbbbbb-darwin-arm64.vsix" },
+      ],
+      vsix_build: "bbbbbbbbbbbb",
+      vsix_version: "1.2.3",
+    },
+    "linux-x64",
+  );
+  assert.equal(
+    linuxFallbackAsset.name,
+    "kdx-1.2.3-bbbbbbbbbbbb-darwin-arm64.vsix",
+  );
+  const universalAsset = wrapper.__test.selectVsixAsset(
+    {
+      assets: [
+        { name: "kdx-1.2.3-bbbbbbbbbbbb-darwin-arm64.vsix" },
+        { name: "kdx-1.2.3-bbbbbbbbbbbb.vsix" },
+      ],
+      vsix_build: "bbbbbbbbbbbb",
+      vsix_version: "1.2.3",
+    },
+    "linux-x64",
+  );
+  assert.equal(universalAsset.name, "kdx-1.2.3-bbbbbbbbbbbb.vsix");
   assert.equal(
     wrapper.__test.selectVsixAsset(
       {
@@ -223,6 +258,20 @@ async function main() {
       )
       .toString("utf8"),
     '{"id":1,"method":"thread/list","params":{"cwd":["/workspace/one","/workspace/two"]}}\n',
+  );
+  assert.equal(
+    wrapper.__test.rewriteThreadListRequests(
+      '{"id":1,"method":"thread/list"}\n',
+      "/workspace/one",
+    ),
+    '{"id":1,"method":"thread/list","params":{"cwd":"/workspace/one"}}\n',
+  );
+  assert.equal(
+    wrapper.__test.rewriteThreadListRequests(
+      '{"id":1,"method":"thread/list","params":{"cwd":null}}\n',
+      "/workspace/one",
+    ),
+    '{"id":1,"method":"thread/list","params":{"cwd":"/workspace/one"}}\n',
   );
   assert.equal(
     wrapper.__test.rewriteThreadListRequests("partial json", "/workspace/one"),
@@ -280,11 +329,22 @@ async function main() {
       },
       { id: 2, method: "thread/read", params: { threadId: "t1" } },
       { id: 3, method: "thread/list", params: { cwd: "/explicit" } },
+      {
+        id: 4,
+        method: "thread/list",
+        params: { cwd: ["/workspace/one", "/workspace/two"] },
+      },
     ],
   );
   assert.equal(registeredCommands.has("kdx.checkForUpdates"), true);
   assert.deepEqual(configurationUpdates, [
     { key: "localeOverride", section: "kdx", target: 1, value: "zh-CN" },
+    {
+      key: "runKDXInWindowsSubsystemForLinux",
+      section: "kdx",
+      target: 1,
+      value: true,
+    },
   ]);
   assert.equal(await wrapper.deactivate(), "deactivated");
   for (const disposable of disposables) {

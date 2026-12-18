@@ -6,6 +6,8 @@ on:
       - kdx-overlay
     paths:
       - ".github/workflows/kdx-release.yml"
+      - "AGENTS.md"
+      - "README.md"
       - "alias/**"
   workflow_dispatch:
     inputs:
@@ -41,9 +43,12 @@ jobs:
       binary_name: ${{ steps.alias.outputs.binary_name }}
       display_name: ${{ steps.alias.outputs.display_name }}
       env_prefix: ${{ steps.alias.outputs.env_prefix }}
+      initial_main_sha: ${{ steps.release.outputs.initial_main_sha }}
+      initial_overlay_sha: ${{ steps.release.outputs.initial_overlay_sha }}
       release_tag: ${{ steps.release.outputs.release_tag }}
       should_build_cli: ${{ steps.release.outputs.should_build_cli }}
       should_build_vsix: ${{ steps.release.outputs.should_build_vsix }}
+      should_promote: ${{ steps.release.outputs.should_promote }}
       upstream_tag: ${{ steps.release.outputs.upstream_tag }}
       vsix_asset: ${{ steps.release.outputs.vsix_asset }}
       vsix_build: ${{ steps.release.outputs.vsix_build }}
@@ -121,6 +126,49 @@ jobs:
           REQUESTED_TAG: ${{ github.event.inputs.upstream_tag }}
         run: |
           set -euo pipefail
+          git fetch --force --no-tags origin \
+            refs/heads/main:refs/remotes/origin/main \
+            refs/heads/kdx-overlay:refs/remotes/origin/kdx-overlay
+          initial_main_sha="$(git rev-parse refs/remotes/origin/main)"
+          initial_overlay_sha="$(git rev-parse refs/remotes/origin/kdx-overlay)"
+
+          stale_run=false
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+            if [[ "$GITHUB_SHA" != "$initial_main_sha" ]]; then
+              echo "::warning::Skipping stale schedule run (${GITHUB_SHA} != main ${initial_main_sha})."
+              stale_run=true
+            elif [[ "$initial_main_sha" != "$initial_overlay_sha" ]]; then
+              echo "::warning::Skipping schedule run because main (${initial_main_sha}) and kdx-overlay (${initial_overlay_sha}) have diverged."
+              stale_run=true
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            if [[ "$GITHUB_SHA" != "$initial_overlay_sha" ]]; then
+              echo "::warning::Skipping superseded push run (${GITHUB_SHA} != kdx-overlay ${initial_overlay_sha})."
+              stale_run=true
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF_NAME" == "kdx-overlay" ]]; then
+            if [[ "$GITHUB_SHA" != "$initial_overlay_sha" ]]; then
+              echo "::warning::Skipping superseded dispatch run (${GITHUB_SHA} != kdx-overlay ${initial_overlay_sha})."
+              stale_run=true
+            fi
+          fi
+
+          if [[ "$stale_run" == "true" ]]; then
+            {
+              echo "initial_main_sha=$initial_main_sha"
+              echo "initial_overlay_sha=$initial_overlay_sha"
+              echo "upstream_tag="
+              echo "release_tag="
+              echo "should_build_cli=false"
+              echo "should_build_vsix=false"
+              echo "should_promote=false"
+              echo "vsix_asset="
+              echo "vsix_build="
+              echo "vsix_version="
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           upstream_tag="$REQUESTED_TAG"
           if [[ -z "$upstream_tag" ]]; then
             upstream_tag="$(
@@ -159,24 +207,69 @@ jobs:
               "${BINARY_NAME}-darwin-arm64.tar.gz.sha256" \
               "${BINARY_NAME}-linux-amd64.tar.gz" \
               "${BINARY_NAME}-linux-amd64.tar.gz.sha256" \
-              "install.sh"; do
+              "install.sh" \
+              "install.sh.sha256"; do
               if ! grep -Fxq "$cli_asset" <<< "$release_assets"; then
                 should_build_cli=true
               fi
             done
-            if ! grep -Fxq "$vsix_asset" <<< "$release_assets" || \
-              ! grep -Fxq "install.sh.sha256" <<< "$release_assets"; then
-              should_build_vsix=true
-            fi
+            for required_vsix_asset in \
+              "$vsix_asset" \
+              "${vsix_asset}.sha256" \
+              "kdx-update.json"; do
+              if ! grep -Fxq "$required_vsix_asset" <<< "$release_assets"; then
+                should_build_vsix=true
+              fi
+            done
           else
             should_build_cli=true
             should_build_vsix=true
           fi
+
+          overlay_version="$(
+            python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          print(tomllib.loads(Path("codex-rs/Cargo.toml").read_text())["workspace"]["package"]["version"])
+          PY
+          )"
+          overlay_base_tag="rust-v${overlay_version}"
+          needs_rebase=false
+          if [[ "$overlay_base_tag" != "$upstream_tag" ]]; then
+            needs_rebase=true
+          fi
+
+          should_promote=false
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF_NAME" == "main" && "$initial_main_sha" != "$initial_overlay_sha" ]]; then
+            echo "::warning::Dispatched from main while kdx-overlay has unpromoted changes; skipping promote."
+          elif [[ "$initial_main_sha" != "$initial_overlay_sha" || "$should_build_cli" == "true" || "$should_build_vsix" == "true" || "$needs_rebase" == "true" ]]; then
+            should_promote=true
+          fi
+
+          if [[ "$should_build_cli" == "false" && "$GITHUB_EVENT_NAME" == "push" ]]; then
+            if git diff --name-only "$initial_main_sha" "$GITHUB_SHA" | grep -qE '^alias/(scripts/|kdx\.json)'; then
+              echo "Running dry-run alias smoke check against ${upstream_tag}"
+              smoke_dir="${RUNNER_TEMP}/upstream-smoke"
+              rm -rf "$smoke_dir"
+              git clone --depth 1 --branch "$upstream_tag" https://github.com/openai/codex.git "$smoke_dir"
+              python3 alias/scripts/apply-alias.py --root "$smoke_dir" --config alias/kdx.json
+              python3 alias/scripts/render-install.py \
+                --config alias/kdx.json \
+                --template alias/scripts/install.template.sh \
+                --output "${RUNNER_TEMP}/install.smoke.sh"
+              sh -n "${RUNNER_TEMP}/install.smoke.sh"
+              rm -rf "$smoke_dir" "${RUNNER_TEMP}/install.smoke.sh"
+            fi
+          fi
+
           {
+            echo "initial_main_sha=$initial_main_sha"
+            echo "initial_overlay_sha=$initial_overlay_sha"
             echo "upstream_tag=$upstream_tag"
             echo "release_tag=$release_tag"
             echo "should_build_cli=$should_build_cli"
             echo "should_build_vsix=$should_build_vsix"
+            echo "should_promote=$should_promote"
             echo "vsix_asset=$vsix_asset"
             echo "vsix_build=$vsix_build"
             echo "vsix_version=$vsix_version"
@@ -224,6 +317,24 @@ jobs:
           path: upstream
           persist-credentials: false
 
+      - name: Read upstream Rust toolchain
+        id: rust_toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(
+            python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          p = Path("upstream/codex-rs/rust-toolchain.toml")
+          if p.is_file():
+              print(tomllib.loads(p.read_text()).get("toolchain", {}).get("channel", "1.99.1"))
+          else:
+              print("1.99.1")
+          PY
+          )"
+          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+
       - name: Apply configurable runtime identity
         shell: bash
         run: |
@@ -247,8 +358,9 @@ jobs:
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends binutils pkg-config libcap-dev
 
-      - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
         with:
+          toolchain: ${{ steps.rust_toolchain.outputs.channel }}
           targets: ${{ matrix.target }}
 
       - if: matrix.os == 'linux'
@@ -271,9 +383,43 @@ jobs:
 
       - if: matrix.os == 'linux'
         name: Install musl build tools
+        shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           TARGET: ${{ matrix.target }}
-        run: bash "upstream/.github/scripts/install-musl-build-tools.sh"
+          CODEX_MUSL_RELEASE_LINK_FLAGS: "1"
+        run: |
+          set -euo pipefail
+          curl() {
+            local url="" out="" prev="" arg
+            for arg in "$@"; do
+              if [[ "$prev" == "-o" || "$prev" == "--output" ]]; then
+                out="$arg"
+              elif [[ "$arg" == -o?* && "$arg" != "--"* ]]; then
+                out="${arg#-o}"
+              elif [[ "$arg" =~ ^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?#]+) ]]; then
+                url="$arg"
+              fi
+              prev="$arg"
+            done
+            if [[ -n "$url" && -n "$out" && "$url" =~ ^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?#]+) ]]; then
+              local repository="${BASH_REMATCH[1]}"
+              local tag="${BASH_REMATCH[2]}"
+              local asset="${BASH_REMATCH[3]}"
+              local attempt
+              for attempt in 1 2 3 4 5 6; do
+                if gh release download "$tag" --repo "$repository" \
+                  --pattern "$asset" --output "$out" --clobber; then
+                  return 0
+                fi
+                if [[ "$attempt" -lt 6 ]]; then sleep 3; fi
+              done
+              return 1
+            fi
+            command curl --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 30 "$@"
+          }
+          export -f curl
+          bash "upstream/.github/scripts/install-musl-build-tools.sh"
 
       - if: matrix.os == 'linux'
         name: Disable aws-lc jitter entropy (musl)
@@ -287,29 +433,67 @@ jobs:
 
       - name: Configure rusty_v8 artifacts
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version="$(python3 upstream/.github/scripts/rusty_v8_bazel.py resolved-v8-crate-version)"
-          base_url="https://github.com/openai/codex/releases/download/rusty-v8-v${version}"
+          release_tag="rusty-v8-v${version}"
           binding_dir="${RUNNER_TEMP}/rusty_v8"
-          archive_path="${binding_dir}/librusty_v8_release_${TARGET}.a.gz"
-          binding_path="${binding_dir}/src_binding_release_${TARGET}.rs"
-          checksums_path="${binding_dir}/rusty_v8_release_${TARGET}.sha256"
+          profile="ptrcomp_sandbox_release"
+          archive_name="librusty_v8_${profile}_${TARGET}.a.gz"
+          binding_name="src_binding_${profile}_${TARGET}.rs"
+          checksums_name="rusty_v8_${profile}_${TARGET}.sha256"
+          archive_path="${binding_dir}/${archive_name}"
+          binding_path="${binding_dir}/${binding_name}"
+          checksums_path="${binding_dir}/${checksums_name}"
+          trusted_checksums="${GITHUB_WORKSPACE}/upstream/third_party/v8/rusty_v8_${version//./_}_release_manifests.sha256"
+
+          download_asset() {
+            local attempt
+            for attempt in 1 2 3 4 5 6; do
+              if gh release download "$release_tag" --repo openai/codex \
+                --pattern "$1" --output "$2" --clobber; then
+                return 0
+              fi
+              if [[ "$attempt" -lt 6 ]]; then sleep 3; fi
+            done
+            return 1
+          }
+          if command -v sha256sum >/dev/null 2>&1; then
+            checksum_command=(sha256sum --check -)
+          else
+            checksum_command=(shasum -a 256 --check -)
+          fi
 
           mkdir -p "$binding_dir"
-          curl -fsSL "${base_url}/librusty_v8_release_${TARGET}.a.gz" -o "$archive_path"
-          curl -fsSL "${base_url}/src_binding_release_${TARGET}.rs" -o "$binding_path"
-          curl -fsSL "${base_url}/rusty_v8_release_${TARGET}.sha256" -o "$checksums_path"
-          test "$(wc -l < "$checksums_path")" -eq 2
-          if command -v sha256sum >/dev/null 2>&1; then
-            (cd "$binding_dir" && sha256sum -c "$checksums_path")
-          else
-            (cd "$binding_dir" && shasum -a 256 -c "$checksums_path")
+          download_asset "$checksums_name" "$checksums_path"
+          if [[ -f "$trusted_checksums" ]]; then
+            expected_manifest_checksum="$(grep -F "  ${checksums_name}" "$trusted_checksums" | cut -d ' ' -f 1)"
+            actual_manifest_checksum="$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$checksums_path")"
+            if [[ "$actual_manifest_checksum" != "$expected_manifest_checksum" ]]; then
+              echo "Checksum mismatch for ${checksums_name}: expected ${expected_manifest_checksum}, got ${actual_manifest_checksum}" >&2
+              exit 1
+            fi
           fi
+          download_asset "$archive_name" "$archive_path"
+          download_asset "$binding_name" "$binding_path"
+          test "$(wc -l < "$checksums_path")" -eq 2
+          (cd "$binding_dir" && tr -d '\r' < "$checksums_path" | "${checksum_command[@]}")
           {
             echo "RUSTY_V8_ARCHIVE=$archive_path"
             echo "RUSTY_V8_SRC_BINDING_PATH=$binding_path"
           } >> "$GITHUB_ENV"
+
+      - name: Stage rusty_v8 without native submodules
+        if: matrix.os == 'darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "upstream/.github/scripts/prebuilt_v8_source.py" ]]; then
+            GITHUB_WORKSPACE="${GITHUB_WORKSPACE}/upstream" \
+              python3 "upstream/.github/scripts/prebuilt_v8_source.py"
+          fi
 
       - name: Build release binaries
         working-directory: upstream/codex-rs
@@ -365,6 +549,7 @@ jobs:
 
           "$dist/$BINARY_NAME" --version
           "$dist/$BINARY_NAME" --help | grep -F "Usage: $BINARY_NAME"
+          "$dist/$host_name" --help >/dev/null
           tar -C "$RUNNER_TEMP" -czf \
             "${RUNNER_TEMP}/${BINARY_NAME}-${PLATFORM}.tar.gz" \
             "${BINARY_NAME}-${PLATFORM}"
@@ -471,6 +656,10 @@ jobs:
             echo "External-runtime VSIX unexpectedly contains extension/bin files" >&2
             exit 1
           fi
+          if unzip -p "${RUNNER_TEMP}/${VSIX_ASSET}" extension.vsixmanifest | grep -q 'TargetPlatform='; then
+            echo "External-runtime VSIX unexpectedly specifies TargetPlatform" >&2
+            exit 1
+          fi
           (
             cd "$RUNNER_TEMP"
             shasum -a 256 "$VSIX_ASSET" > "${VSIX_ASSET}.sha256"
@@ -496,18 +685,30 @@ jobs:
           VSIX_VERSION: ${{ needs.detect.outputs.vsix_version }}
         run: |
           set -euo pipefail
-          gh release download "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern "install.sh" \
-            --dir "$RUNNER_TEMP"
-          shasum -a 256 "${RUNNER_TEMP}/install.sh" > \
-            "${RUNNER_TEMP}/install.sh.sha256"
           assets=(
             "${RUNNER_TEMP}/${VSIX_ASSET}"
             "${RUNNER_TEMP}/${VSIX_ASSET}.sha256"
-            "${RUNNER_TEMP}/install.sh.sha256"
             "${RUNNER_TEMP}/kdx-update.json"
           )
+          release_exists=false
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            release_exists=true
+            existing_assets="$(gh release view "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --json assets \
+              --jq '.assets[].name')"
+            if ! grep -Fxq "install.sh.sha256" <<< "$existing_assets"; then
+              gh release download "$RELEASE_TAG" \
+                --repo "$GITHUB_REPOSITORY" \
+                --pattern "install.sh" \
+                --dir "$RUNNER_TEMP"
+              (
+                cd "$RUNNER_TEMP"
+                shasum -a 256 install.sh > install.sh.sha256
+              )
+              assets+=("${RUNNER_TEMP}/install.sh.sha256")
+            fi
+          fi
           release_url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
           download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
           jq -n \
@@ -535,7 +736,7 @@ jobs:
                 {name: $installer_checksum_name, browser_download_url: $installer_checksum_url}
               ]
             }' > "${RUNNER_TEMP}/kdx-update.json"
-          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if [[ "$release_exists" == "true" ]]; then
             gh release upload "$RELEASE_TAG" "${assets[@]}" \
               --repo "$GITHUB_REPOSITORY" \
               --clobber
@@ -558,6 +759,7 @@ jobs:
     if: >-
       always() &&
       needs.detect.result == 'success' &&
+      needs.detect.outputs.should_promote == 'true' &&
       (needs.build.result == 'success' || needs.build.result == 'skipped') &&
       (needs.publish-cli.result == 'success' || needs.publish-cli.result == 'skipped') &&
       (needs.vsix.result == 'success' || needs.vsix.result == 'skipped')
@@ -572,6 +774,8 @@ jobs:
       - name: Squash overlay onto upstream and promote atomically
         shell: bash
         env:
+          INITIAL_MAIN_SHA: ${{ needs.detect.outputs.initial_main_sha }}
+          INITIAL_OVERLAY_SHA: ${{ needs.detect.outputs.initial_overlay_sha }}
           KDX_RELEASE_TOKEN: ${{ secrets.KDX_RELEASE_TOKEN }}
           UPSTREAM_TAG: ${{ needs.detect.outputs.upstream_tag }}
         run: |
@@ -582,11 +786,6 @@ jobs:
           fi
 
           source_commit="$GITHUB_SHA"
-          git fetch --force --no-tags origin \
-            refs/heads/main:refs/remotes/origin/main \
-            refs/heads/kdx-overlay:refs/remotes/origin/kdx-overlay
-          main_commit="$(git rev-parse refs/remotes/origin/main)"
-          overlay_commit="$(git rev-parse refs/remotes/origin/kdx-overlay)"
 
           overlay_version="$(
             git show "${source_commit}:codex-rs/Cargo.toml" |
@@ -618,7 +817,7 @@ jobs:
 
           unexpected_paths="$(
             git diff --name-only "$overlay_base" "$source_commit" |
-              grep -Ev '^(\.github/workflows/kdx-release\.yml|README\.md)$|^alias/' || true
+              grep -Ev '^(\.github/workflows/kdx-release\.yml|AGENTS\.md|README\.md)$|^alias/' || true
           )"
           if [[ -n "$unexpected_paths" ]]; then
             echo "Overlay changes files outside the allowed paths:" >&2
@@ -644,7 +843,7 @@ jobs:
           fi
 
           git push --atomic origin \
-            --force-with-lease="refs/heads/main:${main_commit}" \
-            --force-with-lease="refs/heads/kdx-overlay:${overlay_commit}" \
+            --force-with-lease="refs/heads/main:${INITIAL_MAIN_SHA}" \
+            --force-with-lease="refs/heads/kdx-overlay:${INITIAL_OVERLAY_SHA}" \
             "${candidate_commit}:refs/heads/main" \
             "${candidate_commit}:refs/heads/kdx-overlay"

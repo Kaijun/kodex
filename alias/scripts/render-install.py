@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Render the standalone installer from the active alias configuration."""
 
-from __future__ import annotations
-
 import argparse
 import json
 from pathlib import Path

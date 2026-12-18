@@ -16,13 +16,12 @@ const RELEASES_URL = "https://github.com/Kaijun/kodex/releases/latest";
 const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const UPDATE_DELAY_MS = 15 * 1000;
 const REQUEST_HEADERS = {
-  "Accept": "application/vnd.github+json",
   "User-Agent": "kaijun-kdx-vscode",
-  "X-GitHub-Api-Version": "2022-11-28",
 };
 
 let upstreamExtension;
 let kdxExecutable;
+let processRedirectInstalled = false;
 
 const LEGACY_CONFIGURATION_KEYS = [
   "appearanceDiffMarkerStyle",
@@ -33,7 +32,20 @@ const LEGACY_CONFIGURATION_KEYS = [
   "localeOverride",
   "openOnStartup",
   "reviewDelivery",
-  "runKDXInWindowsSubsystemForLinux",
+];
+
+const LEGACY_CONFIGURATION_MAPPINGS = [
+  ...LEGACY_CONFIGURATION_KEYS.map((key) => ({
+    legacyKeys: [key],
+    targetKey: key,
+  })),
+  {
+    legacyKeys: [
+      "runCodexInWindowsSubsystemForLinux",
+      "runKDXInWindowsSubsystemForLinux",
+    ],
+    targetKey: "runKDXInWindowsSubsystemForLinux",
+  },
 ];
 
 function expandHome(value) {
@@ -87,10 +99,12 @@ function findFromLoginShell() {
   }
 
   const shell = process.env.SHELL || "/bin/zsh";
+  const lookupCommand =
+    path.basename(shell) === "fish" ? "command -s kdx" : "command -v kdx";
   try {
     const output = childProcess.execFileSync(
       shell,
-      ["-ilc", "command -v kdx"],
+      ["-lc", lookupCommand],
       {
         encoding: "utf8",
         timeout: 5000,
@@ -149,11 +163,21 @@ function resolveKdxExecutable() {
 async function migrateLegacyConfiguration() {
   const legacy = vscode.workspace.getConfiguration("chatgpt");
   const current = vscode.workspace.getConfiguration("kdx");
-  for (const key of LEGACY_CONFIGURATION_KEYS) {
-    const legacyValue = legacy.inspect(key)?.globalValue;
-    const currentValue = current.inspect(key)?.globalValue;
-    if (legacyValue !== undefined && currentValue === undefined) {
-      await current.update(key, legacyValue, vscode.ConfigurationTarget.Global);
+  for (const { legacyKeys, targetKey } of LEGACY_CONFIGURATION_MAPPINGS) {
+    const currentValue = current.inspect(targetKey)?.globalValue;
+    if (currentValue !== undefined) {
+      continue;
+    }
+    for (const legacyKey of legacyKeys) {
+      const legacyValue = legacy.inspect(legacyKey)?.globalValue;
+      if (legacyValue !== undefined) {
+        await current.update(
+          targetKey,
+          legacyValue,
+          vscode.ConfigurationTarget.Global,
+        );
+        break;
+      }
     }
   }
 }
@@ -206,15 +230,22 @@ function rewriteThreadListRequests(chunk, cwdValues) {
       }
       try {
         const request = JSON.parse(jsonLine);
+        if (request?.method !== "thread/list") {
+          return line;
+        }
         if (
-          request?.method !== "thread/list" ||
-          request.params === null ||
-          typeof request.params !== "object" ||
-          Object.hasOwn(request.params, "cwd")
+          request.params !== undefined &&
+          (request.params === null ||
+            typeof request.params !== "object" ||
+            Array.isArray(request.params))
         ) {
           return line;
         }
-        request.params.cwd = cwdValues;
+        const params = request.params || {};
+        if (params.cwd != null) {
+          return line;
+        }
+        request.params = { ...params, cwd: cwdValues };
         changed = true;
         return `${JSON.stringify(request)}${carriageReturn}`;
       } catch {
@@ -233,13 +264,79 @@ function installSessionListFilter(child) {
     return child;
   }
   const originalWrite = child.stdin.write;
+  const originalEnd =
+    typeof child.stdin.end === "function" ? child.stdin.end : undefined;
+  let pending = "";
+
+  function writeCallbackFromArgs(args) {
+    for (let index = args.length - 1; index >= 0; index -= 1) {
+      if (typeof args[index] === "function") {
+        return args[index];
+      }
+    }
+    return undefined;
+  }
+
   child.stdin.write = function filteredWrite(chunk, ...args) {
+    const binary = Buffer.isBuffer(chunk) || chunk instanceof Uint8Array;
+    if (!binary && typeof chunk !== "string") {
+      return originalWrite.call(this, chunk, ...args);
+    }
+    const encoding = !binary && typeof args[0] === "string" ? args[0] : "utf8";
+    const text = binary ? Buffer.from(chunk).toString("utf8") : chunk;
+    const combined = pending + text;
+    const lastNewline = combined.lastIndexOf("\n");
+    if (lastNewline === -1) {
+      pending = combined;
+      const callback = writeCallbackFromArgs(args);
+      if (callback) {
+        queueMicrotask(callback);
+      }
+      return true;
+    }
+    const complete = combined.slice(0, lastNewline + 1);
+    pending = combined.slice(lastNewline + 1);
     const updated = rewriteThreadListRequests(
-      chunk,
+      complete,
       currentProjectSessionCwds(),
     );
-    return originalWrite.call(this, updated, ...args);
+    const payload = binary ? Buffer.from(updated, "utf8") : updated;
+    if (!binary && typeof args[0] === "string") {
+      return originalWrite.call(this, payload, encoding, ...args.slice(1));
+    }
+    return originalWrite.call(this, payload, ...args);
   };
+
+  if (originalEnd) {
+    child.stdin.end = function filteredEnd(chunk, ...args) {
+      if (typeof chunk === "function") {
+        args = [chunk, ...args];
+        chunk = undefined;
+      }
+      const binary =
+        chunk !== undefined &&
+        (Buffer.isBuffer(chunk) || chunk instanceof Uint8Array);
+      const text =
+        chunk === undefined
+          ? ""
+          : binary
+            ? Buffer.from(chunk).toString("utf8")
+            : typeof chunk === "string"
+              ? chunk
+              : undefined;
+      if (text !== undefined && (pending.length > 0 || text.length > 0)) {
+        const combined = pending + text;
+        pending = "";
+        const updated = rewriteThreadListRequests(
+          combined,
+          currentProjectSessionCwds(),
+        );
+        const payload = binary ? Buffer.from(updated, "utf8") : updated;
+        return originalEnd.call(this, payload, ...args);
+      }
+      return originalEnd.call(this, chunk, ...args);
+    };
+  }
   return child;
 }
 
@@ -259,6 +356,10 @@ function isAppServerInvocation(command, args) {
 }
 
 function installProcessRedirect() {
+  if (processRedirectInstalled) {
+    return;
+  }
+  processRedirectInstalled = true;
   for (const method of ["spawn", "spawnSync", "execFile", "execFileSync"]) {
     const original = childProcess[method];
     childProcess[method] = function redirected(command, ...args) {
@@ -301,6 +402,7 @@ function request(url, redirects = 0) {
         }
         const chunks = [];
         response.on("data", (chunk) => chunks.push(chunk));
+        response.on("error", reject);
         response.on("end", () => resolve(Buffer.concat(chunks)));
       },
     );
@@ -373,37 +475,64 @@ function isVsixUpdate(vsixAsset, packageJSON) {
 }
 
 function selectVsixAsset(release, platformName) {
-  const pattern = new RegExp(
-    `^kdx-(\\d+\\.\\d+\\.\\d+)-([0-9a-f]{12})-${platformName}\\.vsix$`,
-  );
-  const assets = release.assets
+  const pattern =
+    /^kdx-(\d+\.\d+\.\d+)-([0-9a-f]{12})(?:-([a-z0-9-]+))?\.vsix$/;
+  const assets = (Array.isArray(release.assets) ? release.assets : [])
     .map((asset) => {
-      const match = asset.name.match(pattern);
+      const match = String(asset.name || "").match(pattern);
       return match
-        ? { ...asset, build: match[2], version: match[1] }
+        ? {
+            ...asset,
+            build: match[2],
+            platform: match[3] || "universal",
+            version: match[1],
+          }
         : undefined;
     })
     .filter(Boolean);
 
+  let candidates = assets;
   if (release.vsix_build) {
     const expectedVersion = numericVersion(release.vsix_version)?.join(".");
-    return assets.find(
+    candidates = assets.filter(
       (asset) =>
         asset.build === release.vsix_build &&
         (!expectedVersion ||
           numericVersion(asset.version)?.join(".") === expectedVersion),
     );
+  } else {
+    candidates = [...assets].sort((left, right) => {
+      if (isNewer(left.version, right.version)) {
+        return -1;
+      }
+      if (isNewer(right.version, left.version)) {
+        return 1;
+      }
+      return 0;
+    });
   }
 
-  return assets.sort((left, right) => {
-    if (isNewer(left.version, right.version)) {
-      return -1;
+  if (candidates.length === 0) {
+    return undefined;
+  }
+
+  if (platformName) {
+    const targetMatches = candidates.filter(
+      (asset) => asset.platform === platformName,
+    );
+    if (targetMatches.length > 0) {
+      return targetMatches[0];
     }
-    if (isNewer(right.version, left.version)) {
-      return 1;
-    }
-    return 0;
-  })[0];
+  }
+
+  const universalMatches = candidates.filter(
+    (asset) => asset.platform === "universal",
+  );
+  if (universalMatches.length > 0) {
+    return universalMatches[0];
+  }
+
+  return candidates[0];
 }
 
 function targetPlatform() {
@@ -559,12 +688,8 @@ async function installVsix(release, vsixAsset) {
   }
 }
 
-async function offerVsixUpdate(context, release, manual) {
-  const platformName = targetPlatform();
-  if (!platformName) {
-    return false;
-  }
-  const vsixAsset = selectVsixAsset(release, platformName);
+async function offerVsixUpdate(context, release, _manual) {
+  const vsixAsset = selectVsixAsset(release, targetPlatform());
   const currentPackage = context.extension.packageJSON;
   const currentVersion = currentPackage.version;
   if (!vsixAsset || !isVsixUpdate(vsixAsset, currentPackage)) {
@@ -588,8 +713,6 @@ async function offerVsixUpdate(context, release, manual) {
     await installVsix(release, vsixAsset);
   } else if (action === "View Release") {
     await vscode.env.openExternal(vscode.Uri.parse(release.html_url));
-  } else if (manual) {
-    return true;
   }
   return true;
 }

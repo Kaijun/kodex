@@ -17,11 +17,13 @@ The default VSIX removes `extension/bin/` completely. At activation time,
 5. The interactive login shell.
 
 The wrapper redirects the upstream app-server launch to that executable. On
-macOS arm64, a missing or invalid CLI produces an `Install KDX CLI` action. The
-action downloads the installer and its checksum from the current KDX Release,
-verifies SHA-256, and runs the installer only after the user clicks it. Other
-platforms receive a link to the Release. Runtime settings use the `kdx`
-configuration namespace; values left by older repacks under `chatgpt` are
+macOS arm64 and Linux x64, a missing or invalid CLI produces an `Install KDX CLI`
+action. The action downloads the installer and its checksum from the current KDX
+Release, verifies SHA-256, and runs the installer only after the user clicks it.
+Other platforms receive a link to the Release. External-runtime VSIX packages
+strip `TargetPlatform` from `extension.vsixmanifest` so the same VSIX installs on
+both macOS arm64 and Linux x64. Runtime settings use the `kdx` configuration
+namespace; values left by older repacks or upstream installs under `chatgpt` are
 migrated on activation.
 
 `kdx.showCurrentProjectSessionsOnly` defaults to `true` and limits
@@ -63,7 +65,8 @@ exists. A manual workflow run can opt into `force_vsix` when replacement is
 specifically required.
 
 The extension downloads the fixed `releases/latest/download/kdx-update.json`
-manifest at most once every six hours, avoiding anonymous GitHub API limits. It
+manifest at most once every six hours, avoiding anonymous GitHub API limits
+(the CLI TUI update check also reads `tag_name` from this manifest). It
 compares its package version and KDX build ID with the VSIX asset, and the output
 of `kdx --version` with the KDX release tag. New VSIX files are downloaded,
 SHA-256 verified, and installed when `kdx.autoUpdate` is enabled. CLI updates

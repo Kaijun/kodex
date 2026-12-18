@@ -78,7 +78,7 @@ esac
 
 if [ -z "$install_dir" ]; then
   current_exe="$(command -v "$command_name" || true)"
-  if [ -n "$current_exe" ]; then
+  if [ -n "$current_exe" ] && [ -f "$current_exe" ]; then
     case "$current_exe" in
       /*) ;;
       *) current_exe="$(cd "$(dirname "$current_exe")" && pwd -P)/$(basename "$current_exe")" ;;
@@ -189,8 +189,18 @@ if ! mv -f "$new_host" "$destination_host"; then
   exit 1
 fi
 if ! mv -f "$new_main" "$destination_main"; then
-  if [ "$had_host" = true ]; then cp -p "$backup_host" "$destination_host"; else rm -f "$destination_host"; fi
-  if [ "$had_main" = true ]; then cp -p "$backup_main" "$destination_main"; else rm -f "$destination_main"; fi
+  if [ "$had_host" = true ]; then
+    cp -p "$backup_host" "$new_host"
+    mv -f "$new_host" "$destination_host"
+  else
+    rm -f "$destination_host"
+  fi
+  if [ "$had_main" = true ]; then
+    cp -p "$backup_main" "$new_main"
+    mv -f "$new_main" "$destination_main"
+  else
+    rm -f "$destination_main"
+  fi
   echo "Failed to install ${display_name}; the previous installation was restored." >&2
   exit 1
 fi

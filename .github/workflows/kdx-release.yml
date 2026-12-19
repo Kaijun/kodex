@@ -297,6 +297,7 @@ jobs:
       BINARY_NAME: ${{ needs.detect.outputs.binary_name }}
       DISPLAY_NAME: ${{ needs.detect.outputs.display_name }}
       ENV_PREFIX: ${{ needs.detect.outputs.env_prefix }}
+      GH_TOKEN: ${{ github.token }}
       TARGET: ${{ matrix.target }}
       PLATFORM: ${{ matrix.platform }}
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
@@ -304,51 +305,95 @@ jobs:
       CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: "off"
       CARGO_PROFILE_RELEASE_STRIP: "symbols"
     steps:
-      - name: Check out alias overlay
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          path: overlay
-
       - name: Check out exact upstream release
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: openai/codex
           ref: ${{ needs.detect.outputs.upstream_tag }}
-          path: upstream
           persist-credentials: false
 
-      - name: Read upstream Rust toolchain
-        id: rust_toolchain
+      - name: Check out alias overlay
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: .kdx-overlay
+
+      - name: Stage overlay tooling
         shell: bash
         run: |
           set -euo pipefail
-          channel="$(
-            python3 - <<'PY'
-          import tomllib
-          from pathlib import Path
-          p = Path("upstream/codex-rs/rust-toolchain.toml")
-          if p.is_file():
-              print(tomllib.loads(p.read_text()).get("toolchain", {}).get("channel", "1.99.1"))
-          else:
-              print("1.99.1")
-          PY
-          )"
-          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+          rm -rf "${RUNNER_TEMP}/overlay"
+          mv .kdx-overlay "${RUNNER_TEMP}/overlay"
 
       - name: Apply configurable runtime identity
         shell: bash
         run: |
           set -euo pipefail
-          python3 overlay/alias/scripts/test_apply_alias.py
-          python3 overlay/alias/scripts/test_render_install.py
-          python3 overlay/alias/scripts/apply-alias.py \
-            --root upstream \
-            --config overlay/alias/kdx.json
-          python3 overlay/alias/scripts/render-install.py \
-            --config overlay/alias/kdx.json \
-            --template overlay/alias/scripts/install.template.sh \
+          overlay="${RUNNER_TEMP}/overlay"
+          python3 "${overlay}/alias/scripts/test_apply_alias.py"
+          python3 "${overlay}/alias/scripts/test_render_install.py"
+          python3 "${overlay}/alias/scripts/apply-alias.py" \
+            --root "${GITHUB_WORKSPACE}" \
+            --config "${overlay}/alias/kdx.json"
+          python3 "${overlay}/alias/scripts/render-install.py" \
+            --config "${overlay}/alias/kdx.json" \
+            --template "${overlay}/alias/scripts/install.template.sh" \
             --output "${RUNNER_TEMP}/install.sh"
           sh -n "${RUNNER_TEMP}/install.sh"
+
+      - name: Install resilient GitHub Release curl shim
+        shell: bash
+        run: |
+          set -euo pipefail
+          real_curl="$(command -v curl)"
+          shim_dir="${RUNNER_TEMP}/shims"
+          mkdir -p "$shim_dir"
+          cat > "${shim_dir}/curl" <<SHIM
+          #!/usr/bin/env bash
+          set -euo pipefail
+          real_curl=$(printf '%q' "$real_curl")
+          url=""
+          out=""
+          write_code=false
+          prev=""
+          for arg in "\$@"; do
+            if [[ "\$prev" == "-o" || "\$prev" == "--output" ]]; then
+              out="\$arg"
+            elif [[ "\$prev" == "-w" || "\$prev" == "--write-out" ]]; then
+              write_code=true
+            elif [[ "\$arg" == --output=* ]]; then
+              out="\${arg#--output=}"
+            elif [[ "\$arg" == -o?* && "\$arg" != "--"* ]]; then
+              out="\${arg#-o}"
+            elif [[ "\$arg" == --write-out=* ]]; then
+              write_code=true
+            elif [[ "\$arg" == -w?* && "\$arg" != "--"* ]]; then
+              write_code=true
+            elif [[ "\$arg" =~ ^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?#]+) ]]; then
+              url="\$arg"
+            fi
+            prev="\$arg"
+          done
+          if [[ -n "\$url" && -n "\$out" && -n "\${GH_TOKEN:-}" ]] && command -v gh >/dev/null 2>&1; then
+            if [[ "\$url" =~ ^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?#]+) ]]; then
+              repository="\${BASH_REMATCH[1]}"
+              tag="\${BASH_REMATCH[2]}"
+              asset="\${BASH_REMATCH[3]}"
+              for attempt in 1 2 3 4 5 6; do
+                if gh release download "\$tag" --repo "\$repository" \
+                  --pattern "\$asset" --output "\$out" --clobber >/dev/null 2>&1; then
+                  if [[ "\$write_code" == "true" ]]; then
+                    printf '200'
+                  fi
+                  exit 0
+                fi
+                if [[ "\$attempt" -lt 6 ]]; then sleep 3; fi
+              done
+            fi
+          fi
+          exec "\$real_curl" "\$@"
+          SHIM
+          chmod 0755 "${shim_dir}/curl"
+          echo "${shim_dir}" >> "$GITHUB_PATH"
 
       - name: Install native build dependencies (Linux)
         if: matrix.os == 'linux'
@@ -358,68 +403,79 @@ jobs:
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends binutils pkg-config libcap-dev
 
-      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
-        with:
-          toolchain: ${{ steps.rust_toolchain.outputs.channel }}
-          targets: ${{ matrix.target }}
+      - name: Set up Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(
+            python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          p = Path("codex-rs/rust-toolchain.toml")
+          if p.is_file():
+              print(tomllib.loads(p.read_text()).get("toolchain", {}).get("channel", "stable"))
+          else:
+              print("stable")
+          PY
+          )"
+          echo "Using Rust toolchain: ${channel}"
+          export PATH="${HOME}/.cargo/bin:${PATH}"
+          echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install "$channel" --profile minimal --target "$TARGET" --no-self-update
+          rustup default "$channel"
+          echo "RUSTUP_TOOLCHAIN=${channel}" >> "$GITHUB_ENV"
+          rustc --version
+          cargo --version
 
       - if: matrix.os == 'linux'
         name: Use hermetic Cargo home (musl)
         shell: bash
         run: |
           set -euo pipefail
-          cargo_home="${GITHUB_WORKSPACE}/.cargo-home"
+          cargo_home="${RUNNER_TEMP}/cargo-home"
           mkdir -p "${cargo_home}/bin"
           echo "CARGO_HOME=${cargo_home}" >> "$GITHUB_ENV"
           echo "${cargo_home}/bin" >> "$GITHUB_PATH"
           : > "${cargo_home}/config.toml"
 
       - if: matrix.os == 'linux'
+        id: zig_version
+        name: Read upstream Zig version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(
+            python3 - <<'PY'
+          import re
+          from pathlib import Path
+          p = Path(".github/workflows/rust-release.yml")
+          version = "0.14.0"
+          if p.is_file():
+              match = re.search(
+                  r"mlugg/setup-zig@[^\n]+\n\s+with:\n(?:\s+[^\n]+\n)*?\s+version:\s*['\"]?([0-9]+\.[0-9]+\.[0-9]+)['\"]?",
+                  p.read_text(),
+              )
+              if match:
+                  version = match.group(1)
+          print(version)
+          PY
+          )"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - if: matrix.os == 'linux'
         name: Install Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.14.0
+          version: ${{ steps.zig_version.outputs.version }}
           use-cache: false
 
       - if: matrix.os == 'linux'
         name: Install musl build tools
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
           TARGET: ${{ matrix.target }}
           CODEX_MUSL_RELEASE_LINK_FLAGS: "1"
-        run: |
-          set -euo pipefail
-          curl() {
-            local url="" out="" prev="" arg
-            for arg in "$@"; do
-              if [[ "$prev" == "-o" || "$prev" == "--output" ]]; then
-                out="$arg"
-              elif [[ "$arg" == -o?* && "$arg" != "--"* ]]; then
-                out="${arg#-o}"
-              elif [[ "$arg" =~ ^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?#]+) ]]; then
-                url="$arg"
-              fi
-              prev="$arg"
-            done
-            if [[ -n "$url" && -n "$out" && "$url" =~ ^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?#]+) ]]; then
-              local repository="${BASH_REMATCH[1]}"
-              local tag="${BASH_REMATCH[2]}"
-              local asset="${BASH_REMATCH[3]}"
-              local attempt
-              for attempt in 1 2 3 4 5 6; do
-                if gh release download "$tag" --repo "$repository" \
-                  --pattern "$asset" --output "$out" --clobber; then
-                  return 0
-                fi
-                if [[ "$attempt" -lt 6 ]]; then sleep 3; fi
-              done
-              return 1
-            fi
-            command curl --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 30 "$@"
-          }
-          export -f curl
-          bash "upstream/.github/scripts/install-musl-build-tools.sh"
+        run: bash "${GITHUB_WORKSPACE}/.github/scripts/install-musl-build-tools.sh"
 
       - if: matrix.os == 'linux'
         name: Disable aws-lc jitter entropy (musl)
@@ -432,71 +488,21 @@ jobs:
           echo "${target_no_jitter}=1" >> "$GITHUB_ENV"
 
       - name: Configure rusty_v8 artifacts
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          version="$(python3 upstream/.github/scripts/rusty_v8_bazel.py resolved-v8-crate-version)"
-          release_tag="rusty-v8-v${version}"
-          binding_dir="${RUNNER_TEMP}/rusty_v8"
-          profile="ptrcomp_sandbox_release"
-          archive_name="librusty_v8_${profile}_${TARGET}.a.gz"
-          binding_name="src_binding_${profile}_${TARGET}.rs"
-          checksums_name="rusty_v8_${profile}_${TARGET}.sha256"
-          archive_path="${binding_dir}/${archive_name}"
-          binding_path="${binding_dir}/${binding_name}"
-          checksums_path="${binding_dir}/${checksums_name}"
-          trusted_checksums="${GITHUB_WORKSPACE}/upstream/third_party/v8/rusty_v8_${version//./_}_release_manifests.sha256"
-
-          download_asset() {
-            local attempt
-            for attempt in 1 2 3 4 5 6; do
-              if gh release download "$release_tag" --repo openai/codex \
-                --pattern "$1" --output "$2" --clobber; then
-                return 0
-              fi
-              if [[ "$attempt" -lt 6 ]]; then sleep 3; fi
-            done
-            return 1
-          }
-          if command -v sha256sum >/dev/null 2>&1; then
-            checksum_command=(sha256sum --check -)
-          else
-            checksum_command=(shasum -a 256 --check -)
-          fi
-
-          mkdir -p "$binding_dir"
-          download_asset "$checksums_name" "$checksums_path"
-          if [[ -f "$trusted_checksums" ]]; then
-            expected_manifest_checksum="$(grep -F "  ${checksums_name}" "$trusted_checksums" | cut -d ' ' -f 1)"
-            actual_manifest_checksum="$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$checksums_path")"
-            if [[ "$actual_manifest_checksum" != "$expected_manifest_checksum" ]]; then
-              echo "Checksum mismatch for ${checksums_name}: expected ${expected_manifest_checksum}, got ${actual_manifest_checksum}" >&2
-              exit 1
-            fi
-          fi
-          download_asset "$archive_name" "$archive_path"
-          download_asset "$binding_name" "$binding_path"
-          test "$(wc -l < "$checksums_path")" -eq 2
-          (cd "$binding_dir" && tr -d '\r' < "$checksums_path" | "${checksum_command[@]}")
-          {
-            echo "RUSTY_V8_ARCHIVE=$archive_path"
-            echo "RUSTY_V8_SRC_BINDING_PATH=$binding_path"
-          } >> "$GITHUB_ENV"
+        uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: ${{ matrix.target }}
 
       - name: Stage rusty_v8 without native submodules
         if: matrix.os == 'darwin'
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -f "upstream/.github/scripts/prebuilt_v8_source.py" ]]; then
-            GITHUB_WORKSPACE="${GITHUB_WORKSPACE}/upstream" \
-              python3 "upstream/.github/scripts/prebuilt_v8_source.py"
+          if [[ -f ".github/scripts/prebuilt_v8_source.py" ]]; then
+            python3 ".github/scripts/prebuilt_v8_source.py"
           fi
 
       - name: Build release binaries
-        working-directory: upstream/codex-rs
+        working-directory: codex-rs
         shell: bash
         run: |
           set -euo pipefail
@@ -511,7 +517,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          release_dir="upstream/codex-rs/target/${TARGET}/release"
+          release_dir="codex-rs/target/${TARGET}/release"
           dist="${RUNNER_TEMP}/${BINARY_NAME}-${PLATFORM}"
           host_name="${BINARY_NAME}-code-mode-host"
           mkdir -p "$dist"

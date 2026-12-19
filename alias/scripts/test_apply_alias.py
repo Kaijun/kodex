@@ -83,8 +83,11 @@ class RewriteUnixInstallCommandTest(unittest.TestCase):
     def update_arm(command: str) -> str:
         return f'UpdateAction::StandaloneUnix => ("sh", &["-c", {command}]),'
 
-    def test_rewrites_legacy_and_current_installers(self) -> None:
-        for command in (LEGACY_INSTALL_COMMAND, CURRENT_INSTALL_COMMAND):
+    def test_rewrites_legacy_and_current_and_novel_installers(self) -> None:
+        novel_command = (
+            'r##"tmp=$(mktemp) && curl -qfsSL https://new.example.com/install.sh -o "$tmp" && sh "$tmp""##'
+        )
+        for command in (LEGACY_INSTALL_COMMAND, CURRENT_INSTALL_COMMAND, novel_command):
             for prefix in ("CODEX", "KDX"):
                 with self.subTest(command=command, prefix=prefix):
                     source = self.update_arm(command.replace("CODEX_", f"{prefix}_"))
@@ -108,9 +111,9 @@ class RewriteUnixInstallCommandTest(unittest.TestCase):
         self.assertNotIn("https://chatgpt.com/codex/install.sh", updated)
         self.assertEqual(updated.count("releases/latest/download/install.sh"), 3)
 
-    def test_rejects_changed_or_ambiguous_installer(self) -> None:
+    def test_rejects_missing_or_ambiguous_installer(self) -> None:
         for source, count in (
-            (self.update_arm('"unknown installer"'), 0),
+            ('UpdateAction::Other => ("sh", &["-c", "echo hi"]),', 0),
             (self.update_arm(CURRENT_INSTALL_COMMAND) * 2, 2),
             (CURRENT_INSTALL_COMMAND, 0),
         ):
@@ -167,7 +170,7 @@ class ApplyRuntimeIdentityTest(unittest.TestCase):
             "cli/src/main.rs",
             '/// Codex CLI\n#[clap(\n    author,\n    bin_name = "codex",\n'
             'override_usage = "codex [OPTIONS] [PROMPT]\\n'
-            '       codex [OPTIONS] <COMMAND> [ARGS]"\n'
+            '       codex [OPTIONS] <COMMAND> [ARGS]"\n)]\n'
             '"Updating Codex via"\n"Please restart Codex."\n'
             '"CODEX_HOME"\n".codex"\nthread.codex.shutdown();\n',
         )
@@ -178,7 +181,10 @@ class ApplyRuntimeIdentityTest(unittest.TestCase):
             '"https://api.github.com/repos/openai/codex/releases/latest";\n'
             "Duration::hours(20)\n",
         )
-        self.write_source("tui/src/update_versions.rs", '.strip_prefix("rust-v")\n')
+        self.write_source(
+            "tui/src/update_versions.rs",
+            'pub fn extract_version_from_latest_tag(tag: &str) { tag.strip_prefix("rust-v") }\n',
+        )
         self.write_update_action(CURRENT_INSTALL_COMMAND)
 
     def write_source(self, name: str, source: str) -> None:
@@ -208,6 +214,8 @@ class ApplyRuntimeIdentityTest(unittest.TestCase):
             for name in names:
                 self.assertIn(f'[[bin]]\nname = "{name}"', source)
         cli = (self.source_root / "cli/src/main.rs").read_text()
+        self.assertIn('name = "kdx"', cli)
+        self.assertIn('bin_name = "kdx"', cli)
         self.assertIn('"KDX_HOME"', cli)
         self.assertIn('".kdx"', cli)
         self.assertIn("thread.codex.shutdown();", cli)
@@ -227,6 +235,47 @@ class ApplyRuntimeIdentityTest(unittest.TestCase):
         versions = (self.source_root / "tui/src/update_versions.rs").read_text()
         self.assertIn('.strip_prefix("kdx-v")', versions)
 
+    def test_survives_relocated_and_reformatted_upstream_layout(self) -> None:
+        # Remove optional helper crates and relocate required ones.
+        (self.source_root / "code-mode-host/Cargo.toml").unlink()
+        (self.source_root / "linux-sandbox/Cargo.toml").unlink()
+        (self.source_root / "windows-sandbox-rs/Cargo.toml").unlink()
+        self.write_source(
+            "crates/host/Cargo.toml",
+            '[[bin]]\npath = "src/main.rs"\nrequired-features = ["js"]\nname = "codex-code-mode-host"\n',
+        )
+        self.write_source(
+            "cli/src/main.rs",
+            '#[clap(\n    version,\n    bin_name = "codex",\n'
+            '    override_usage = "codex [FLAGS] <SUBCMD>"\n)]\n'
+            '"Reworded update message"\n',
+        )
+        self.write_source(
+            "tui/src/updates.rs",
+            "const LATEST_RELEASE_URL: &str = "
+            '"https://api.github.com/repos/openai/codex/releases/latest";\n'
+            "Duration::hours(/*hours*/ 24)\n",
+        )
+        self.write_source(
+            "tui/src/update_action.rs",
+            'UpdateAction::StandaloneUnix => ("sh", &["-c", "echo custom"]),\n'
+            "pub fn get_update_action() -> Option<UpdateAction> {\n"
+            "    if true { return None; }\n    UpdateAction::from_install_context()\n}\n",
+        )
+        APPLY_ALIAS.apply_runtime_identity(self.root, ALIAS)
+        self.assertIn(
+            'name = "kdx-code-mode-host"',
+            (self.source_root / "crates/host/Cargo.toml").read_text(),
+        )
+        cli = (self.source_root / "cli/src/main.rs").read_text()
+        self.assertIn('override_usage = "kdx [FLAGS] <SUBCMD>"', cli)
+        self.assertIn('bin_name = "kdx"', cli)
+        updates = (self.source_root / "tui/src/updates.rs").read_text()
+        self.assertIn("Duration::hours(1)", updates)
+        action = (self.source_root / "tui/src/update_action.rs").read_text()
+        self.assertIn("Some(UpdateAction::StandaloneUnix)", action)
+        self.assertIn("releases/latest/download/install.sh", action)
+
     def test_preserves_legacy_release_support(self) -> None:
         self.write_source(
             "shell-escalation/Cargo.toml", '[[bin]]\nname = "codex-execve-wrapper"\n'
@@ -238,14 +287,9 @@ class ApplyRuntimeIdentityTest(unittest.TestCase):
         action = (self.source_root / "tui/src/update_action.rs").read_text()
         self.assertNotIn("https://chatgpt.com/codex/install.sh", action)
 
-    def test_rejects_missing_required_binary_manifest(self) -> None:
+    def test_rejects_missing_required_binary_target(self) -> None:
         (self.source_root / "code-mode-host/Cargo.toml").unlink()
-        with self.assertRaises(FileNotFoundError):
-            APPLY_ALIAS.apply_runtime_identity(self.root, ALIAS)
-
-    def test_rejects_changed_legacy_binary_target(self) -> None:
-        self.write_source("shell-escalation/Cargo.toml", '[[bin]]\nname = "changed"\n')
-        with self.assertRaisesRegex(RuntimeError, "expected 1 occurrence"):
+        with self.assertRaisesRegex(RuntimeError, "codex-code-mode-host"):
             APPLY_ALIAS.apply_runtime_identity(self.root, ALIAS)
 
 

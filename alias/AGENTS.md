@@ -48,20 +48,26 @@ changed.
 
 ### 1. Syncing or Fixing a Broken Upstream Rust Release
 
+The `build` job checks out the exact `openai/codex` release tag directly into
+`${GITHUB_WORKSPACE}` (staging this overlay under `${RUNNER_TEMP}/overlay`) and
+delegates build plumbing straight to upstream:
+
+- **Rust toolchain**: read dynamically from `codex-rs/rust-toolchain.toml` and
+  installed via `rustup` (`RUSTUP_TOOLCHAIN` set to avoid extra component fetches).
+- **Zig version** (Linux musl): parsed dynamically from
+  `.github/workflows/rust-release.yml`.
+- **musl tools & V8**: invokes upstream's `.github/scripts/install-musl-build-tools.sh`,
+  `./.github/actions/setup-rusty-v8`, and macOS `.github/scripts/prebuilt_v8_source.py`
+  through a `PATH` `curl` shim backed by authenticated `gh release download` retries.
+
 When `openai/codex` cuts a new `rust-vX.Y.Z` tag and the KDX `build` job fails:
 
-1. Check upstream build changes against `.github/workflows/kdx-release.yml`:
-   - `codex-rs/rust-toolchain.toml`: `build` reads `toolchain.channel`
-     dynamically; verify `dtolnay/rust-toolchain` supports the requested version.
-   - `.github/workflows/rust-release.yml` and `.github/actions/setup-rusty-v8`:
-     check the `rusty_v8` profile (`ptrcomp_sandbox_release`), manifest checksum
-     verification, and whether macOS requires `prebuilt_v8_source.py`.
-   - `.github/scripts/install-musl-build-tools.sh`: check required env vars (e.g.,
-     `CODEX_MUSL_RELEASE_LINK_FLAGS=1`) and GitHub Release downloads intercepted
-     by the workflow's `curl()` wrapper.
+1. Check upstream build changes against `.github/workflows/kdx-release.yml` (only
+   update env vars like `CODEX_MUSL_RELEASE_LINK_FLAGS=1` or step conditions if
+   upstream changed how it invokes those scripts).
 2. Dry-run `alias/scripts/apply-alias.py` against a checkout of the target
    upstream tag (`--root /tmp/upstream --config alias/kdx.json`). Any missing or
-   changed upstream anchor must fail closed with an explicit `RuntimeError`.
+   changed critical invariant must fail closed with an explicit `RuntimeError`.
 3. Update `alias/scripts/apply-alias.py` and `alias/scripts/test_apply_alias.py`
    or `.github/workflows/kdx-release.yml` on `kdx-overlay`, never inside
    `codex-rs/`.
@@ -69,10 +75,18 @@ When `openai/codex` cuts a new `rust-vX.Y.Z` tag and the KDX `build` job fails:
 ### 2. Modifying CLI Runtime Aliasing
 
 - Edit `alias/scripts/apply-alias.py` and `alias/scripts/test_apply_alias.py`.
-- Every critical replacement (`Cargo.toml` `[[bin]]`, `cli/src/main.rs`,
-  `updates.rs`, `update_versions.rs`, `update_action.rs`) must assert an exact
-  match count so upstream changes fail loudly instead of silently producing
-  un-aliased binaries or broken self-update commands.
+- Prefer **structural, self-discovering replacements** over brittle line-layout
+  or hardcoded-path anchors:
+  - Cargo `[[bin]]` targets are discovered across all `codex-rs/**/Cargo.toml`
+    files; `codex` and `codex-code-mode-host` are **required** (fail closed if
+    count != 1), while helper binaries (e.g., `codex-linux-sandbox`, retired
+    `codex-execve-wrapper`) are **optional**.
+  - Critical runtime anchors (`bin_name`, `override_usage`, `LATEST_RELEASE_URL`,
+    check interval `Duration::hours(...)`, `strip_prefix("rust-v")`,
+    `UpdateAction::StandaloneUnix` shell literal, and `get_update_action()`) must
+    fail closed if match count != 1.
+  - Cosmetic strings (doc comments, human-readable status messages, resume help
+    examples) are best-effort so upstream copy edits never break releases.
 - Note that `codex-rs/tui/src/updates.rs` is patched to read
   `releases/latest/download/kdx-update.json` (whose `tag_name` field matches
   `ReleaseInfo`) to avoid anonymous GitHub API rate limits.

@@ -1,0 +1,855 @@
+name: alias-release
+
+on:
+  push:
+    branches:
+      - kdx-overlay
+    paths:
+      - ".github/workflows/kdx-release.yml"
+      - "AGENTS.md"
+      - "README.md"
+      - "alias/**"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: Optional stable upstream tag, for example rust-v0.144.5
+        required: false
+        type: string
+      force_cli:
+        description: Rebuild CLI assets even when the current release is complete
+        required: false
+        default: false
+        type: boolean
+      force_vsix:
+        description: Rebuild the current VSIX asset even when it already exists
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: "17 * * * *"
+
+concurrency:
+  group: alias-release
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: write
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      binary_name: ${{ steps.alias.outputs.binary_name }}
+      display_name: ${{ steps.alias.outputs.display_name }}
+      env_prefix: ${{ steps.alias.outputs.env_prefix }}
+      initial_main_sha: ${{ steps.release.outputs.initial_main_sha }}
+      initial_overlay_sha: ${{ steps.release.outputs.initial_overlay_sha }}
+      release_tag: ${{ steps.release.outputs.release_tag }}
+      should_build_cli: ${{ steps.release.outputs.should_build_cli }}
+      should_build_vsix: ${{ steps.release.outputs.should_build_vsix }}
+      should_promote: ${{ steps.release.outputs.should_promote }}
+      upstream_tag: ${{ steps.release.outputs.upstream_tag }}
+      vsix_asset: ${{ steps.release.outputs.vsix_asset }}
+      vsix_build: ${{ steps.release.outputs.vsix_build }}
+      vsix_version: ${{ steps.release.outputs.vsix_version }}
+    steps:
+      - name: Check out alias overlay
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Validate tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 alias/scripts/test_apply_alias.py
+          python3 alias/scripts/test_render_install.py
+          python3 -m py_compile alias/vsix/rebrand.py
+          node --check alias/vsix/extension-wrapper.js
+          node alias/vsix/test-wrapper.js
+
+      - name: Disable unrelated fork workflows
+        if: github.repository == 'Kaijun/kodex'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          current_workflow=".github/workflows/kdx-release.yml"
+          gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows?per_page=100" \
+            --jq '.workflows[] | select(.state == "active") | [.id, .path] | @tsv' |
+            while IFS=$'\t' read -r workflow_id workflow_path; do
+              if [[ "$workflow_path" != "$current_workflow" ]]; then
+                echo "Disabling $workflow_path"
+                gh api --method PUT \
+                  "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow_id}/disable" ||
+                  echo "::warning::Could not disable $workflow_path"
+              fi
+            done
+
+          gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/actions/runs?status=in_progress&per_page=100" \
+            --jq '.workflow_runs[] | [.id, .head_sha, .path] | @tsv' |
+            while IFS=$'\t' read -r run_id head_sha workflow_path; do
+              if [[ "$run_id" != "$GITHUB_RUN_ID" && "$head_sha" == "$GITHUB_SHA" ]]; then
+                echo "Cancelling $workflow_path run $run_id"
+                gh api --method POST \
+                  "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/cancel" || true
+              fi
+            done
+
+      - name: Read alias configuration
+        id: alias
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          alias = json.loads(Path("alias/kdx.json").read_text())
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+              for key in ("binary_name", "display_name", "env_prefix", "release_prefix"):
+                  print(f"{key}={alias[key]}", file=output)
+          PY
+
+      - name: Resolve latest stable upstream release
+        id: release
+        shell: bash
+        env:
+          BINARY_NAME: ${{ steps.alias.outputs.binary_name }}
+          FORCE_CLI: ${{ github.event_name == 'workflow_dispatch' && inputs.force_cli }}
+          FORCE_VSIX: ${{ github.event_name == 'workflow_dispatch' && inputs.force_vsix }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PREFIX: ${{ steps.alias.outputs.release_prefix }}
+          REQUESTED_TAG: ${{ github.event.inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          git fetch --force --no-tags origin \
+            refs/heads/main:refs/remotes/origin/main \
+            refs/heads/kdx-overlay:refs/remotes/origin/kdx-overlay
+          initial_main_sha="$(git rev-parse refs/remotes/origin/main)"
+          initial_overlay_sha="$(git rev-parse refs/remotes/origin/kdx-overlay)"
+
+          stale_run=false
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+            if [[ "$GITHUB_SHA" != "$initial_main_sha" ]]; then
+              echo "::warning::Skipping stale schedule run (${GITHUB_SHA} != main ${initial_main_sha})."
+              stale_run=true
+            elif [[ "$initial_main_sha" != "$initial_overlay_sha" ]]; then
+              echo "::warning::Skipping schedule run because main (${initial_main_sha}) and kdx-overlay (${initial_overlay_sha}) have diverged."
+              stale_run=true
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            if [[ "$GITHUB_SHA" != "$initial_overlay_sha" ]]; then
+              echo "::warning::Skipping superseded push run (${GITHUB_SHA} != kdx-overlay ${initial_overlay_sha})."
+              stale_run=true
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF_NAME" == "kdx-overlay" ]]; then
+            if [[ "$GITHUB_SHA" != "$initial_overlay_sha" ]]; then
+              echo "::warning::Skipping superseded dispatch run (${GITHUB_SHA} != kdx-overlay ${initial_overlay_sha})."
+              stale_run=true
+            fi
+          fi
+
+          if [[ "$stale_run" == "true" ]]; then
+            {
+              echo "initial_main_sha=$initial_main_sha"
+              echo "initial_overlay_sha=$initial_overlay_sha"
+              echo "upstream_tag="
+              echo "release_tag="
+              echo "should_build_cli=false"
+              echo "should_build_vsix=false"
+              echo "should_promote=false"
+              echo "vsix_asset="
+              echo "vsix_build="
+              echo "vsix_version="
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          upstream_tag="$REQUESTED_TAG"
+          if [[ -z "$upstream_tag" ]]; then
+            upstream_tag="$(
+              curl --fail --silent --show-error --location \
+                --header "Accept: application/vnd.github+json" \
+                --header "Authorization: Bearer ${GH_TOKEN}" \
+                --header "X-GitHub-Api-Version: 2022-11-28" \
+                https://api.github.com/repos/openai/codex/releases/latest |
+                jq -er '.tag_name'
+            )"
+          fi
+          if [[ ! "$upstream_tag" =~ ^rust-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Expected rust-vX.Y.Z, got: $upstream_tag" >&2
+            exit 1
+          fi
+
+          release_tag="${RELEASE_PREFIX}${BASH_REMATCH[1]}"
+          vsix_json="$(
+            python3 alias/vsix/rebrand.py \
+              --platform darwin-arm64 \
+              --print-latest-json
+          )"
+          vsix_version="$(jq -er '.version' <<< "$vsix_json")"
+          vsix_build="$(jq -er '.build' <<< "$vsix_json")"
+          vsix_asset="kdx-${vsix_version}-${vsix_build}-darwin-arm64.vsix"
+
+          should_build_cli="$FORCE_CLI"
+          should_build_vsix="$FORCE_VSIX"
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            release_assets="$(gh release view "$release_tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --json assets \
+              --jq '.assets[].name')"
+            for cli_asset in \
+              "${BINARY_NAME}-darwin-arm64.tar.gz" \
+              "${BINARY_NAME}-darwin-arm64.tar.gz.sha256" \
+              "${BINARY_NAME}-linux-amd64.tar.gz" \
+              "${BINARY_NAME}-linux-amd64.tar.gz.sha256" \
+              "install.sh" \
+              "install.sh.sha256"; do
+              if ! grep -Fxq "$cli_asset" <<< "$release_assets"; then
+                should_build_cli=true
+              fi
+            done
+            for required_vsix_asset in \
+              "$vsix_asset" \
+              "${vsix_asset}.sha256" \
+              "kdx-update.json"; do
+              if ! grep -Fxq "$required_vsix_asset" <<< "$release_assets"; then
+                should_build_vsix=true
+              fi
+            done
+          else
+            should_build_cli=true
+            should_build_vsix=true
+          fi
+
+          overlay_version="$(
+            python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          print(tomllib.loads(Path("codex-rs/Cargo.toml").read_text())["workspace"]["package"]["version"])
+          PY
+          )"
+          overlay_base_tag="rust-v${overlay_version}"
+          needs_rebase=false
+          if [[ "$overlay_base_tag" != "$upstream_tag" ]]; then
+            needs_rebase=true
+          fi
+
+          should_promote=false
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF_NAME" == "main" && "$initial_main_sha" != "$initial_overlay_sha" ]]; then
+            echo "::warning::Dispatched from main while kdx-overlay has unpromoted changes; skipping promote."
+          elif [[ "$initial_main_sha" != "$initial_overlay_sha" || "$should_build_cli" == "true" || "$should_build_vsix" == "true" || "$needs_rebase" == "true" ]]; then
+            should_promote=true
+          fi
+
+          if [[ "$should_build_cli" == "false" && "$GITHUB_EVENT_NAME" == "push" ]]; then
+            if git diff --name-only "$initial_main_sha" "$GITHUB_SHA" | grep -qE '^alias/(scripts/|kdx\.json)'; then
+              echo "Running dry-run alias smoke check against ${upstream_tag}"
+              smoke_dir="${RUNNER_TEMP}/upstream-smoke"
+              rm -rf "$smoke_dir"
+              git clone --depth 1 --branch "$upstream_tag" https://github.com/openai/codex.git "$smoke_dir"
+              python3 alias/scripts/apply-alias.py --root "$smoke_dir" --config alias/kdx.json
+              python3 alias/scripts/render-install.py \
+                --config alias/kdx.json \
+                --template alias/scripts/install.template.sh \
+                --output "${RUNNER_TEMP}/install.smoke.sh"
+              sh -n "${RUNNER_TEMP}/install.smoke.sh"
+              rm -rf "$smoke_dir" "${RUNNER_TEMP}/install.smoke.sh"
+            fi
+          fi
+
+          {
+            echo "initial_main_sha=$initial_main_sha"
+            echo "initial_overlay_sha=$initial_overlay_sha"
+            echo "upstream_tag=$upstream_tag"
+            echo "release_tag=$release_tag"
+            echo "should_build_cli=$should_build_cli"
+            echo "should_build_vsix=$should_build_vsix"
+            echo "should_promote=$should_promote"
+            echo "vsix_asset=$vsix_asset"
+            echo "vsix_build=$vsix_build"
+            echo "vsix_version=$vsix_version"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.should_build_cli == 'true'
+    name: Build CLI (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            os: darwin
+            platform: darwin-arm64
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            os: linux
+            platform: linux-amd64
+    env:
+      BINARY_NAME: ${{ needs.detect.outputs.binary_name }}
+      DISPLAY_NAME: ${{ needs.detect.outputs.display_name }}
+      ENV_PREFIX: ${{ needs.detect.outputs.env_prefix }}
+      GH_TOKEN: ${{ github.token }}
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: "off"
+      CARGO_PROFILE_RELEASE_STRIP: "symbols"
+    steps:
+      - name: Check out exact upstream release
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: openai/codex
+          ref: ${{ needs.detect.outputs.upstream_tag }}
+          persist-credentials: false
+
+      - name: Check out alias overlay
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: .kdx-overlay
+
+      - name: Stage overlay tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/overlay"
+          mv .kdx-overlay "${RUNNER_TEMP}/overlay"
+
+      - name: Apply configurable runtime identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          overlay="${RUNNER_TEMP}/overlay"
+          python3 "${overlay}/alias/scripts/test_apply_alias.py"
+          python3 "${overlay}/alias/scripts/test_render_install.py"
+          python3 "${overlay}/alias/scripts/apply-alias.py" \
+            --root "${GITHUB_WORKSPACE}" \
+            --config "${overlay}/alias/kdx.json"
+          python3 "${overlay}/alias/scripts/render-install.py" \
+            --config "${overlay}/alias/kdx.json" \
+            --template "${overlay}/alias/scripts/install.template.sh" \
+            --output "${RUNNER_TEMP}/install.sh"
+          sh -n "${RUNNER_TEMP}/install.sh"
+
+      - name: Install resilient GitHub Release curl shim
+        shell: bash
+        run: |
+          set -euo pipefail
+          real_curl="$(command -v curl)"
+          shim_dir="${RUNNER_TEMP}/shims"
+          mkdir -p "$shim_dir"
+          cat > "${shim_dir}/curl" <<SHIM
+          #!/usr/bin/env bash
+          set -euo pipefail
+          real_curl=$(printf '%q' "$real_curl")
+          url=""
+          out=""
+          write_code=false
+          prev=""
+          for arg in "\$@"; do
+            if [[ "\$prev" == "-o" || "\$prev" == "--output" ]]; then
+              out="\$arg"
+            elif [[ "\$prev" == "-w" || "\$prev" == "--write-out" ]]; then
+              write_code=true
+            elif [[ "\$arg" == --output=* ]]; then
+              out="\${arg#--output=}"
+            elif [[ "\$arg" == -o?* && "\$arg" != "--"* ]]; then
+              out="\${arg#-o}"
+            elif [[ "\$arg" == --write-out=* ]]; then
+              write_code=true
+            elif [[ "\$arg" == -w?* && "\$arg" != "--"* ]]; then
+              write_code=true
+            elif [[ "\$arg" =~ ^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?#]+) ]]; then
+              url="\$arg"
+            fi
+            prev="\$arg"
+          done
+          if [[ -n "\$url" && -n "\$out" && -n "\${GH_TOKEN:-}" ]] && command -v gh >/dev/null 2>&1; then
+            if [[ "\$url" =~ ^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?#]+) ]]; then
+              repository="\${BASH_REMATCH[1]}"
+              tag="\${BASH_REMATCH[2]}"
+              asset="\${BASH_REMATCH[3]}"
+              for attempt in 1 2 3 4 5 6; do
+                if gh release download "\$tag" --repo "\$repository" \
+                  --pattern "\$asset" --output "\$out" --clobber >/dev/null 2>&1; then
+                  if [[ "\$write_code" == "true" ]]; then
+                    printf '200'
+                  fi
+                  exit 0
+                fi
+                if [[ "\$attempt" -lt 6 ]]; then sleep 3; fi
+              done
+            fi
+          fi
+          exec "\$real_curl" "\$@"
+          SHIM
+          chmod 0755 "${shim_dir}/curl"
+          echo "${shim_dir}" >> "$GITHUB_PATH"
+
+      - name: Install native build dependencies (Linux)
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends binutils pkg-config libcap-dev
+
+      - name: Set up Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(
+            python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          p = Path("codex-rs/rust-toolchain.toml")
+          if p.is_file():
+              print(tomllib.loads(p.read_text()).get("toolchain", {}).get("channel", "stable"))
+          else:
+              print("stable")
+          PY
+          )"
+          echo "Using Rust toolchain: ${channel}"
+          export PATH="${HOME}/.cargo/bin:${PATH}"
+          echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install "$channel" --profile minimal --target "$TARGET" --no-self-update
+          rustup default "$channel"
+          echo "RUSTUP_TOOLCHAIN=${channel}" >> "$GITHUB_ENV"
+          rustc --version
+          cargo --version
+
+      - if: matrix.os == 'linux'
+        name: Use hermetic Cargo home (musl)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_home="${RUNNER_TEMP}/cargo-home"
+          mkdir -p "${cargo_home}/bin"
+          echo "CARGO_HOME=${cargo_home}" >> "$GITHUB_ENV"
+          echo "${cargo_home}/bin" >> "$GITHUB_PATH"
+          : > "${cargo_home}/config.toml"
+
+      - if: matrix.os == 'linux'
+        id: zig_version
+        name: Read upstream Zig version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(
+            python3 - <<'PY'
+          import re
+          from pathlib import Path
+          p = Path(".github/workflows/rust-release.yml")
+          version = "0.14.0"
+          if p.is_file():
+              match = re.search(
+                  r"mlugg/setup-zig@[^\n]+\n\s+with:\n(?:\s+[^\n]+\n)*?\s+version:\s*['\"]?([0-9]+\.[0-9]+\.[0-9]+)['\"]?",
+                  p.read_text(),
+              )
+              if match:
+                  version = match.group(1)
+          print(version)
+          PY
+          )"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - if: matrix.os == 'linux'
+        name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ steps.zig_version.outputs.version }}
+          use-cache: false
+
+      - if: matrix.os == 'linux'
+        name: Install musl build tools
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CODEX_MUSL_RELEASE_LINK_FLAGS: "1"
+        run: bash "${GITHUB_WORKSPACE}/.github/scripts/install-musl-build-tools.sh"
+
+      - if: matrix.os == 'linux'
+        name: Disable aws-lc jitter entropy (musl)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "AWS_LC_SYS_NO_JITTER_ENTROPY=1" >> "$GITHUB_ENV"
+          target_no_jitter="AWS_LC_SYS_NO_JITTER_ENTROPY_${TARGET}"
+          target_no_jitter="${target_no_jitter//-/_}"
+          echo "${target_no_jitter}=1" >> "$GITHUB_ENV"
+
+      - name: Configure rusty_v8 artifacts
+        uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Stage rusty_v8 without native submodules
+        if: matrix.os == 'darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f ".github/scripts/prebuilt_v8_source.py" ]]; then
+            python3 ".github/scripts/prebuilt_v8_source.py"
+          fi
+
+      - name: Build release binaries
+        working-directory: codex-rs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build \
+            --target "$TARGET" \
+            --release \
+            --timings \
+            --bin "$BINARY_NAME" \
+            --bin "${BINARY_NAME}-code-mode-host"
+
+      - name: Stage, sign, and verify bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_dir="codex-rs/target/${TARGET}/release"
+          dist="${RUNNER_TEMP}/${BINARY_NAME}-${PLATFORM}"
+          host_name="${BINARY_NAME}-code-mode-host"
+          mkdir -p "$dist"
+          cp "$release_dir/$BINARY_NAME" "$dist/$BINARY_NAME"
+          cp "$release_dir/$host_name" "$dist/$host_name"
+          chmod 0755 "$dist/$BINARY_NAME" "$dist/$host_name"
+
+          if [[ "${{ matrix.os }}" == "darwin" ]]; then
+            for executable in "$dist/$BINARY_NAME" "$dist/$host_name"; do
+              strip -x "$executable"
+              identifier="com.kaijun.$(basename "$executable" | tr '-' '.')"
+              codesign --force --sign - --identifier "$identifier" --timestamp=none "$executable"
+              test "$(lipo -archs "$executable")" = "arm64"
+              codesign --verify --strict --verbose=2 "$executable"
+              if codesign -dv --verbose=4 "$executable" 2>&1 | grep -Eqi 'codex'; then
+                echo "Forbidden legacy identity in code signature: $executable" >&2
+                exit 1
+              fi
+              if [[ "$(basename "$executable")" == "$BINARY_NAME" ]] && \
+                ! grep -aFq "${ENV_PREFIX}_HOME" "$executable"; then
+                echo "Missing aliased home environment variable in binary: $executable" >&2
+                exit 1
+              fi
+            done
+          else
+            for executable in "$dist/$BINARY_NAME" "$dist/$host_name"; do
+              strip --strip-unneeded "$executable"
+              if [[ "$(basename "$executable")" == "$BINARY_NAME" ]] && \
+                ! grep -aFq "${ENV_PREFIX}_HOME" "$executable"; then
+                echo "Missing aliased home environment variable in binary: $executable" >&2
+                exit 1
+              fi
+            done
+          fi
+
+          "$dist/$BINARY_NAME" --version
+          "$dist/$BINARY_NAME" --help | grep -F "Usage: $BINARY_NAME"
+          "$dist/$host_name" --help >/dev/null
+          tar -C "$RUNNER_TEMP" -czf \
+            "${RUNNER_TEMP}/${BINARY_NAME}-${PLATFORM}.tar.gz" \
+            "${BINARY_NAME}-${PLATFORM}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "$RUNNER_TEMP" && sha256sum "${BINARY_NAME}-${PLATFORM}.tar.gz" > "${BINARY_NAME}-${PLATFORM}.tar.gz.sha256")
+            (cd "$RUNNER_TEMP" && sha256sum install.sh > install.sh.sha256)
+          else
+            (cd "$RUNNER_TEMP" && shasum -a 256 "${BINARY_NAME}-${PLATFORM}.tar.gz" > "${BINARY_NAME}-${PLATFORM}.tar.gz.sha256")
+            (cd "$RUNNER_TEMP" && shasum -a 256 install.sh > install.sh.sha256)
+          fi
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: ${{ needs.detect.outputs.binary_name }}-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/${{ needs.detect.outputs.binary_name }}-${{ matrix.platform }}.tar.gz
+            ${{ runner.temp }}/${{ needs.detect.outputs.binary_name }}-${{ matrix.platform }}.tar.gz.sha256
+            ${{ runner.temp }}/install.sh
+            ${{ runner.temp }}/install.sh.sha256
+          if-no-files-found: error
+
+  publish-cli:
+    name: Publish CLI release assets
+    needs:
+      - detect
+      - build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download target artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: ${{ runner.temp }}/artifacts
+          pattern: ${{ needs.detect.outputs.binary_name }}-*
+
+      - name: Publish CLI assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.detect.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ needs.detect.outputs.upstream_tag }}
+          BINARY_NAME: ${{ needs.detect.outputs.binary_name }}
+          DISPLAY_NAME: ${{ needs.detect.outputs.display_name }}
+        run: |
+          set -euo pipefail
+          staging="${RUNNER_TEMP}/dist"
+          mkdir -p "$staging"
+          find "${RUNNER_TEMP}/artifacts" -type f -exec cp -f {} "$staging/" \;
+
+          assets=()
+          for asset in \
+            "${staging}/${BINARY_NAME}-darwin-arm64.tar.gz" \
+            "${staging}/${BINARY_NAME}-darwin-arm64.tar.gz.sha256" \
+            "${staging}/${BINARY_NAME}-linux-amd64.tar.gz" \
+            "${staging}/${BINARY_NAME}-linux-amd64.tar.gz.sha256" \
+            "${staging}/install.sh" \
+            "${staging}/install.sh.sha256"; do
+            if [[ ! -f "$asset" ]]; then
+              echo "Missing expected release asset: $asset" >&2
+              exit 1
+            fi
+            assets+=("$asset")
+          done
+
+          notes="Built from upstream ${UPSTREAM_TAG} for macOS arm64 and Linux amd64."
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes "$notes"
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "${DISPLAY_NAME} ${RELEASE_TAG}" \
+              --notes "$notes"
+          fi
+
+  vsix:
+    name: Repackage external-runtime VSIX
+    needs:
+      - detect
+      - build
+      - publish-cli
+    if: >-
+      always() &&
+      needs.detect.outputs.should_build_vsix == 'true' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      (needs.publish-cli.result == 'success' || needs.publish-cli.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out KDX overlay
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Download and repackage upstream VSIX
+        shell: bash
+        env:
+          VSIX_ASSET: ${{ needs.detect.outputs.vsix_asset }}
+        run: |
+          set -euo pipefail
+          python3 alias/vsix/rebrand.py \
+            --platform darwin-arm64 \
+            --output "${RUNNER_TEMP}/${VSIX_ASSET}"
+          if unzip -l "${RUNNER_TEMP}/${VSIX_ASSET}" | grep -q 'extension/bin/'; then
+            echo "External-runtime VSIX unexpectedly contains extension/bin files" >&2
+            exit 1
+          fi
+          if unzip -p "${RUNNER_TEMP}/${VSIX_ASSET}" extension.vsixmanifest | grep -q 'TargetPlatform='; then
+            echo "External-runtime VSIX unexpectedly specifies TargetPlatform" >&2
+            exit 1
+          fi
+          (
+            cd "$RUNNER_TEMP"
+            shasum -a 256 "$VSIX_ASSET" > "${VSIX_ASSET}.sha256"
+          )
+
+      - name: Upload VSIX workflow artifact
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: kdx-vsix-darwin-arm64
+          path: |
+            ${{ runner.temp }}/${{ needs.detect.outputs.vsix_asset }}
+            ${{ runner.temp }}/${{ needs.detect.outputs.vsix_asset }}.sha256
+          if-no-files-found: error
+
+      - name: Publish VSIX to KDX release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.detect.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ needs.detect.outputs.upstream_tag }}
+          VSIX_ASSET: ${{ needs.detect.outputs.vsix_asset }}
+          VSIX_BUILD: ${{ needs.detect.outputs.vsix_build }}
+          VSIX_VERSION: ${{ needs.detect.outputs.vsix_version }}
+        run: |
+          set -euo pipefail
+          assets=(
+            "${RUNNER_TEMP}/${VSIX_ASSET}"
+            "${RUNNER_TEMP}/${VSIX_ASSET}.sha256"
+            "${RUNNER_TEMP}/kdx-update.json"
+          )
+          release_exists=false
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            release_exists=true
+            existing_assets="$(gh release view "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --json assets \
+              --jq '.assets[].name')"
+            if ! grep -Fxq "install.sh.sha256" <<< "$existing_assets"; then
+              gh release download "$RELEASE_TAG" \
+                --repo "$GITHUB_REPOSITORY" \
+                --pattern "install.sh" \
+                --dir "$RUNNER_TEMP"
+              (
+                cd "$RUNNER_TEMP"
+                shasum -a 256 install.sh > install.sh.sha256
+              )
+              assets+=("${RUNNER_TEMP}/install.sh.sha256")
+            fi
+          fi
+          release_url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
+          download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
+          jq -n \
+            --arg tag_name "$RELEASE_TAG" \
+            --arg html_url "$release_url" \
+            --arg vsix_build "$VSIX_BUILD" \
+            --arg vsix_name "$VSIX_ASSET" \
+            --arg vsix_url "${download_url}/${VSIX_ASSET}" \
+            --arg vsix_version "$VSIX_VERSION" \
+            --arg checksum_name "${VSIX_ASSET}.sha256" \
+            --arg checksum_url "${download_url}/${VSIX_ASSET}.sha256" \
+            --arg installer_name "install.sh" \
+            --arg installer_url "${download_url}/install.sh" \
+            --arg installer_checksum_name "install.sh.sha256" \
+            --arg installer_checksum_url "${download_url}/install.sh.sha256" \
+            '{
+              tag_name: $tag_name,
+              html_url: $html_url,
+              vsix_build: $vsix_build,
+              vsix_version: $vsix_version,
+              assets: [
+                {name: $vsix_name, browser_download_url: $vsix_url},
+                {name: $checksum_name, browser_download_url: $checksum_url},
+                {name: $installer_name, browser_download_url: $installer_url},
+                {name: $installer_checksum_name, browser_download_url: $installer_checksum_url}
+              ]
+            }' > "${RUNNER_TEMP}/kdx-update.json"
+          if [[ "$release_exists" == "true" ]]; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            notes="KDX ${RELEASE_TAG}, built from ${UPSTREAM_TAG}; VSIX ${VSIX_VERSION} uses a local KDX CLI."
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "KDX ${RELEASE_TAG}" \
+              --notes "$notes"
+          fi
+
+  promote:
+    name: Promote verified overlay to main and kdx-overlay
+    needs:
+      - detect
+      - build
+      - publish-cli
+      - vsix
+    if: >-
+      always() &&
+      needs.detect.result == 'success' &&
+      needs.detect.outputs.should_promote == 'true' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      (needs.publish-cli.result == 'success' || needs.publish-cli.result == 'skipped') &&
+      (needs.vsix.result == 'success' || needs.vsix.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out tested overlay history
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.KDX_RELEASE_TOKEN }}
+
+      - name: Squash overlay onto upstream and promote atomically
+        shell: bash
+        env:
+          INITIAL_MAIN_SHA: ${{ needs.detect.outputs.initial_main_sha }}
+          INITIAL_OVERLAY_SHA: ${{ needs.detect.outputs.initial_overlay_sha }}
+          KDX_RELEASE_TOKEN: ${{ secrets.KDX_RELEASE_TOKEN }}
+          UPSTREAM_TAG: ${{ needs.detect.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$KDX_RELEASE_TOKEN" ]]; then
+            echo "KDX_RELEASE_TOKEN is required to promote verified branches." >&2
+            exit 1
+          fi
+
+          source_commit="$GITHUB_SHA"
+
+          overlay_version="$(
+            git show "${source_commit}:codex-rs/Cargo.toml" |
+              python3 -c \
+                'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["workspace"]["package"]["version"])'
+          )"
+          if [[ ! "$overlay_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Could not resolve the upstream release underlying the overlay" >&2
+            exit 1
+          fi
+          overlay_base_tag="rust-v${overlay_version}"
+          upstream_tag_ref="refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
+          overlay_tag_ref="refs/tags/${overlay_base_tag}:refs/tags/${overlay_base_tag}"
+          if [[ "$overlay_base_tag" == "$UPSTREAM_TAG" ]]; then
+            git fetch --force --no-tags https://github.com/openai/codex.git \
+              "$upstream_tag_ref"
+          else
+            git fetch --force --no-tags https://github.com/openai/codex.git \
+              "$upstream_tag_ref" \
+              "$overlay_tag_ref"
+          fi
+          upstream_commit="$(git rev-parse "${UPSTREAM_TAG}^{commit}")"
+          overlay_base="$(git rev-parse "${overlay_base_tag}^{commit}")"
+          if ! git merge-base --is-ancestor "$overlay_base" "$source_commit"; then
+            echo "${overlay_base_tag} is not an ancestor of the overlay" >&2
+            exit 1
+          fi
+          echo "Applying overlay from ${overlay_base_tag} onto ${UPSTREAM_TAG}"
+
+          unexpected_paths="$(
+            git diff --name-only "$overlay_base" "$source_commit" |
+              grep -Ev '^(\.github/workflows/kdx-release\.yml|AGENTS\.md|README\.md)$|^alias/' || true
+          )"
+          if [[ -n "$unexpected_paths" ]]; then
+            echo "Overlay changes files outside the allowed paths:" >&2
+            echo "$unexpected_paths" >&2
+            exit 1
+          fi
+
+          parent_count="$(git rev-list --parents -n 1 "$source_commit" | awk '{print NF - 1}')"
+          source_parent=""
+          if [[ "$parent_count" == "1" ]]; then
+            source_parent="$(git rev-parse "${source_commit}^")"
+          fi
+
+          if [[ "$source_parent" == "$upstream_commit" ]]; then
+            candidate_commit="$source_commit"
+          else
+            git switch --detach "$upstream_commit"
+            git diff --binary "$overlay_base" "$source_commit" | git apply --index
+            git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "chore: apply KDX overlay [skip ci]"
+            candidate_commit="$(git rev-parse HEAD)"
+          fi
+
+          git push --atomic origin \
+            --force-with-lease="refs/heads/main:${INITIAL_MAIN_SHA}" \
+            --force-with-lease="refs/heads/kdx-overlay:${INITIAL_OVERLAY_SHA}" \
+            "${candidate_commit}:refs/heads/main" \
+            "${candidate_commit}:refs/heads/kdx-overlay"
